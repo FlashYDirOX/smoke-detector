@@ -1,0 +1,15 @@
+# Python runtime files
+__pycache__/
+*.py[cod]
+
+# Local camera registry and test output
+cameras.csv
+cameras.csv.tmp
+local_test_output/
+
+# Local VOC datasets
+VOC2020/
+VOC2020_test/
+
+# macOS metadata
+.DS_Store
