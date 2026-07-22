@@ -51,8 +51,25 @@ sudo systemctl status smoke-monitor.service
 sudo journalctl -u smoke-monitor.service -f
 ```
 
+每次检测到火焰或烟雾都会写入：
+
+```text
+/var/lib/smoke-monitor/detections.jsonl
+```
+
+## 测试模式
+
+测试摄像头监控但不发送 WeCom 或执行外部告警命令：
+
+```sh
+python smoke_monitor.py --discover --discovery-every 3600 --camera-list cameras.csv --detection-log detections.jsonl --interval 5 --log-only
+```
+
 ## 本地测试
 
 ```sh
-python smoke_monitor.py --test-local VOC2020_test --output local_test_output
+python smoke_monitor.py --test-local <测试文件夹> --output local_test_output
 ```
+
+本地测试和摄像头监控都会在日志中输出每张图像的 `inference` 毫秒耗时；阳性检测的
+`detections.jsonl` 记录中也包含 `inference_ms`。

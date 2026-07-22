@@ -112,6 +112,29 @@ class CameraRegistry:
         pass
 
 
+class DetectionLog:
+    """Append every positive fire/smoke detection to a protected JSONL log."""
+
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self.lock = threading.Lock()
+
+    def record(self, event: dict) -> None:
+        try:
+            with self.lock:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                if self.log_path.exists():
+                    os.chmod(self.log_path, 0o600)
+                with os.fdopen(
+                    os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600),
+                    "a",
+                    encoding="utf-8",
+                ) as file:
+                    file.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError as error:
+            logging.error("Could not write detection log: %s", error)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -213,7 +236,27 @@ class YoloV5Detector:
         self.non_max_suppression = non_max_suppression
         self.scale_coords = scale_coords
         self.device = select_device(device_name)
-        self.model = attempt_load(str(weights), map_location=self.device)
+        # The bundled upstream YOLOv5 loader predates PyTorch 2.6, whose
+        # torch.load default is weights_only=True. Apply the compatibility
+        # override only while loading this trusted local checkpoint, leaving
+        # the upstream submodule source unchanged.
+        original_torch_load = torch.load
+
+        def load_trusted_checkpoint(*args, **kwargs):
+            kwargs.setdefault("weights_only", False)
+            try:
+                return original_torch_load(*args, **kwargs)
+            except TypeError as error:
+                if "weights_only" not in str(error):
+                    raise
+                kwargs.pop("weights_only", None)
+                return original_torch_load(*args, **kwargs)
+
+        torch.load = load_trusted_checkpoint
+        try:
+            self.model = attempt_load(str(weights), map_location=self.device)
+        finally:
+            torch.load = original_torch_load
         self.stride = int(self.model.stride.max())
         self.image_size = check_img_size(image_size, s=self.stride)
         self.half = self.device.type != "cpu"
@@ -389,7 +432,9 @@ def test_local(
             if frame is None:
                 logging.warning("Skipping unreadable image %s", image_path)
                 continue
+            inference_started = time.perf_counter()
             detections = detector.detect(frame)
+            inference_ms = round((time.perf_counter() - inference_started) * 1000, 2)
             alerts = [
                 item for item in detections if item["label"].lower() in alert_labels
             ]
@@ -402,6 +447,7 @@ def test_local(
                 json.dumps(
                     {
                         "source": str(relative),
+                        "inference_ms": inference_ms,
                         "detections": detections,
                         "alerts": alerts,
                     }
@@ -409,10 +455,11 @@ def test_local(
                 + "\n"
             )
             logging.info(
-                "[%d/%d] %s: %d detection(s), %d alert(s)",
+                "[%d/%d] %s: inference=%.2f ms, %d detection(s), %d alert(s)",
                 number,
                 len(image_paths),
                 relative,
+                inference_ms,
                 len(detections),
                 len(alerts),
             )
@@ -426,6 +473,7 @@ def test_local(
 
 def monitor(
     registry: CameraRegistry,
+    detection_log: DetectionLog,
     detector: YoloV5Detector,
     username: str,
     password: str,
@@ -436,6 +484,7 @@ def monitor(
     alarm_command: str | None,
     cooldown: float,
     alert_labels: set[str],
+    log_only: bool,
 ) -> None:
     last_alert: dict[str, float] = {}
     while True:
@@ -451,22 +500,35 @@ def monitor(
                 logging.warning("Could not read frame from %s", camera.host)
                 continue
             registry.upsert(camera)
+            inference_started = time.perf_counter()
             detections = [
                 item
                 for item in detector.detect(frame)
                 if item["label"].lower() in alert_labels
             ]
-            if (
-                detections
-                and time.monotonic() - last_alert.get(camera.host, 0) >= cooldown
-            ):
+            inference_ms = round((time.perf_counter() - inference_started) * 1000, 2)
+            logging.info(
+                "Camera %s: inference=%.2f ms, %d detection(s)",
+                camera.host,
+                inference_ms,
+                len(detections),
+            )
+            if detections:
                 event = {
                     "event": "smoke_or_fire_detected",
                     "timestamp": utc_now(),
                     "camera": camera.host,
                     "rtsp_path": camera.rtsp_path,
+                    "inference_ms": inference_ms,
                     "detections": detections,
                 }
+                detection_log.record(event)
+                logging.warning("DETECTION %s", json.dumps(event, ensure_ascii=False, sort_keys=True))
+            if (
+                detections
+                and not log_only
+                and time.monotonic() - last_alert.get(camera.host, 0) >= cooldown
+            ):
                 emit_alarm(
                     event,
                     annotate(frame, detections),
@@ -515,6 +577,12 @@ def main() -> int:
         help="CSV camera registry (default: cameras.csv)",
     )
     parser.add_argument(
+        "--detection-log",
+        type=Path,
+        default=Path("detections.jsonl"),
+        help="JSONL file that records every positive detection",
+    )
+    parser.add_argument(
         "--test-local",
         type=Path,
         metavar="DIRECTORY",
@@ -554,6 +622,11 @@ def main() -> int:
         help="minimum seconds between alerts per camera",
     )
     parser.add_argument(
+        "--log-only",
+        action="store_true",
+        help="record detections but do not send webhooks or run alarm commands",
+    )
+    parser.add_argument(
         "--alert-label",
         action="append",
         dest="alert_labels",
@@ -572,6 +645,7 @@ def main() -> int:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     registry = CameraRegistry(args.camera_list)
+    detection_log = DetectionLog(args.detection_log)
     try:
         paths = tuple(args.paths or DEFAULT_RTSP_PATHS)
         if args.discover:
@@ -613,6 +687,7 @@ def main() -> int:
             threading.Thread(target=rediscover, daemon=True).start()
         monitor(
             registry,
+            detection_log,
             detector,
             args.username,
             args.password,
@@ -623,6 +698,7 @@ def main() -> int:
             args.alarm_command,
             args.cooldown,
             alert_labels,
+            args.log_only,
         )
     finally:
         registry.close()

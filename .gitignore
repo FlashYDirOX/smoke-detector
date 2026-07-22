@@ -5,13 +5,13 @@ __pycache__/
 # Local camera registry and test output
 cameras.csv
 cameras.csv.tmp
+detections.jsonl
 local_test_output/
 .env
 *.env
 
-# Local VOC datasets
-VOC2020/
-VOC2020_test/
+# Local datasets
+data/
 
 # macOS metadata
 .DS_Store
