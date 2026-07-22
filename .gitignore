@@ -6,6 +6,8 @@ __pycache__/
 cameras.csv
 cameras.csv.tmp
 local_test_output/
+.env
+*.env
 
 # Local VOC datasets
 VOC2020/

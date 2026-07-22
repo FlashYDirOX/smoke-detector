@@ -1,81 +1,58 @@
-# Factory smoke/fire monitor
+# 工厂烟火监控服务
 
-This service discovers authorized Hikvision RTSP cameras on `192.168.10.0/24`,
-keeps a small `cameras.csv` registry, captures one frame per camera every five
-seconds, and uses the bundled YOLOv5 model to detect `fire` and `smoke`.
-
-## Configure
-
-Edit these values at the top of `smoke_monitor.py` before running:
-
-```python
-RTSP_USERNAME = "your-camera-username"
-RTSP_PASSWORD = "your-camera-password"
-WECOM_WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR-BOT-KEY"
-```
-
-Install dependencies in the deployment Python/Conda environment:
+## 安装
 
 ```sh
+git clone --recurse-submodules <仓库地址> /opt/smoke-monitor
+cd /opt/smoke-monitor
+git submodule update --init --recursive
 python -m pip install -r requirements.txt
 ```
 
-## Run
+## systemd 配置
 
-Create or refresh the camera list without RTSP credentials (records hosts with
-port 554 open):
-
-```sh
-python smoke_monitor.py --discover --discover-only --network 192.168.10.0/24
-```
-
-Run the monitor continuously. It scans the network at startup, refreshes the
-camera list every hour, and checks each registered camera every five seconds:
+复制服务文件并按实际环境修改 Python 路径和部署目录：
 
 ```sh
-python smoke_monitor.py --discover --discovery-every 3600 \
-  --camera-list cameras.csv --interval 5
+sudo cp deploy/smoke-monitor.service /etc/systemd/system/smoke-monitor.service
+sudo nano /etc/systemd/system/smoke-monitor.service
 ```
 
-When smoke or fire is detected, the program logs a warning and posts `疑似火灾/烟雾`
-plus an annotated camera image to the configured WeCom group bot. Alerts are
-limited to one per camera per 60 seconds; change this with `--cooldown`.
+创建运行用户、状态目录和密钥文件：
 
-Test the local VOC sample data:
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin smoke-monitor
+sudo install -d -o smoke-monitor -g smoke-monitor -m 700 /var/lib/smoke-monitor
+sudo install -d -m 700 /etc/smoke-monitor
+sudo nano /etc/smoke-monitor/smoke-monitor.env
+```
+
+在 `/etc/smoke-monitor/smoke-monitor.env` 中定义：
+
+```ini
+RTSP_USERNAME=你的摄像头用户名
+RTSP_PASSWORD=你的摄像头密码
+WECOM_WEBHOOK=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的机器人密钥
+```
+
+限制密钥文件权限并启动服务：
+
+```sh
+sudo chown root:smoke-monitor /etc/smoke-monitor/smoke-monitor.env
+sudo chmod 640 /etc/smoke-monitor/smoke-monitor.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now smoke-monitor.service
+sudo systemctl status smoke-monitor.service
+```
+
+查看日志：
+
+```sh
+sudo journalctl -u smoke-monitor.service -f
+```
+
+## 本地测试
 
 ```sh
 python smoke_monitor.py --test-local VOC2020_test --output local_test_output
-```
-
-## Linux cron supervision
-
-Cron does not itself keep a process alive, so use `flock` to ensure at most one
-monitor runs and let cron restart it within one minute if it exits. Replace the
-two absolute paths below with the deployment directory and Conda interpreter.
-
-```sh
-mkdir -p /opt/smoke-monitor/logs
-crontab -e
-```
-
-Add these lines to the user's crontab:
-
-```cron
-@reboot /usr/bin/flock -n /tmp/smoke-monitor.lock /opt/conda/envs/operant/bin/python /opt/smoke-monitor/smoke_monitor.py --discover --discovery-every 3600 --camera-list /opt/smoke-monitor/cameras.csv --interval 5 >> /opt/smoke-monitor/logs/monitor.log 2>&1
-* * * * * /usr/bin/flock -n /tmp/smoke-monitor.lock /opt/conda/envs/operant/bin/python /opt/smoke-monitor/smoke_monitor.py --discover --discovery-every 3600 --camera-list /opt/smoke-monitor/cameras.csv --interval 5 >> /opt/smoke-monitor/logs/monitor.log 2>&1
-```
-
-The cron job starts the monitor after boot and restarts it after a failure. For
-production service management, `systemd` is generally preferable to cron.
-
-## Model source
-
-`fire-smoke-detect-yolov4` is a Git submodule pointing to the upstream
-[gengyanlei/fire-smoke-detect-yolov4](https://github.com/gengyanlei/fire-smoke-detect-yolov4)
-repository. This local checkout includes a PyTorch checkpoint-loading
-compatibility commit; push that submodule commit to an accessible fork before
-sharing this parent repository. Clone a shared copy with:
-
-```sh
-git clone --recurse-submodules <this-repository-url>
 ```

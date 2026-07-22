@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -26,7 +27,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
-from urllib.parse import quote
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
@@ -34,11 +37,10 @@ import numpy as np
 # Use the pinned YOLOv5 implementation that ships with the supplied best.pt.
 YOLOV5_ROOT = Path(__file__).resolve().parent / "fire-smoke-detect-yolov4" / "yolov5"
 
-# Internal deployment configuration. Fill in these three values before running.
-# Keep this file restricted to authorized factory operators.
-RTSP_USERNAME = ""
-RTSP_PASSWORD = ""
-WECOM_WEBHOOK = ""
+# Secrets are supplied by the systemd EnvironmentFile, not stored in source.
+RTSP_USERNAME = os.getenv("RTSP_USERNAME")
+RTSP_PASSWORD = os.getenv("RTSP_PASSWORD")
+WECOM_WEBHOOK = os.getenv("WECOM_WEBHOOK")
 
 DEFAULT_RTSP_PATHS = ("/Streaming/Channels/101", "/Streaming/Channels/102")
 
@@ -282,6 +284,28 @@ def wecom_image_payload(frame: np.ndarray) -> dict:
     )
 
 
+def post_json(endpoint: str, payload: dict, timeout: int) -> None:
+    """POST JSON over HTTPS without exposing webhook keys in a child process list."""
+    if urlparse(endpoint).scheme != "https":
+        logging.error("Webhook must use HTTPS; alert was not sent")
+        return
+    request = Request(endpoint, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            if response.status >= 300:
+                logging.error("Webhook returned HTTP %s", response.status)
+            elif body:
+                try:
+                    result = json.loads(body)
+                    if result.get("errcode", 0) != 0:
+                        logging.error("Webhook rejected alert: errcode=%s", result.get("errcode"))
+                except json.JSONDecodeError:
+                    pass
+    except (HTTPError, URLError, TimeoutError) as error:
+        logging.error("Webhook delivery failed: %s", error)
+
+
 def emit_alarm(
     event: dict,
     frame: np.ndarray,
@@ -292,25 +316,7 @@ def emit_alarm(
     """Emit structured alert to logs, optional webhook, and optional local alarm command."""
     logging.warning("SMOKE/FIRE ALERT %s", json.dumps(event, sort_keys=True))
     if webhook:
-        # curl avoids adding a non-standard HTTP package; command gets event over stdin.
-        subprocess.run(
-            [
-                "curl",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                "@-",
-                webhook,
-            ],
-            input=json.dumps(event).encode(),
-            timeout=10,
-            check=False,
-        )
+        post_json(webhook, event, timeout=10)
     if wecom_webhook:
         summary = ", ".join(
             f"{item['label']} ({item['confidence']:.0%})"
@@ -325,54 +331,17 @@ def emit_alarm(
                 f"检测: {summary}"
             },
         }
-        subprocess.run(
-            [
-                "curl",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-                "--data-binary",
-                "@-",
-                wecom_webhook,
-            ],
-            input=json.dumps(message).encode(),
-            timeout=10,
-            check=False,
-        )
+        post_json(wecom_webhook, message, timeout=10)
         try:
             image_message = wecom_image_payload(frame)
-            subprocess.run(
-                [
-                    "curl",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "-X",
-                    "POST",
-                    "-H",
-                    "Content-Type: application/json",
-                    "--data-binary",
-                    "@-",
-                    wecom_webhook,
-                ],
-                input=json.dumps(image_message).encode(),
-                timeout=20,
-                check=False,
-            )
+            post_json(wecom_webhook, image_message, timeout=20)
         except ValueError as error:
             logging.error("Could not prepare WeCom camera image: %s", error)
     if command:
-        subprocess.run(
-            command,
-            shell=True,
-            input=json.dumps(event).encode(),
-            timeout=10,
-            check=False,
-        )
+        try:
+            subprocess.run(shlex.split(command), input=json.dumps(event).encode(), timeout=10, check=False)
+        except (OSError, ValueError) as error:
+            logging.error("Alarm command failed: %s", error)
 
 
 def annotate(frame: np.ndarray, detections: list[dict]) -> np.ndarray:

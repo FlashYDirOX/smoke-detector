@@ -1,0 +1,24 @@
+[Unit]
+Description=Factory smoke and fire camera monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=smoke-monitor
+Group=smoke-monitor
+WorkingDirectory=/opt/smoke-monitor
+EnvironmentFile=/etc/smoke-monitor/smoke-monitor.env
+ExecStart=/opt/conda/envs/operant/bin/python /opt/smoke-monitor/smoke_monitor.py --discover --discovery-every 3600 --camera-list /var/lib/smoke-monitor/cameras.csv --interval 5
+Restart=always
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/smoke-monitor
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
