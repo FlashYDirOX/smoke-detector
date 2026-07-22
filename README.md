@@ -72,7 +72,9 @@ production service management, `systemd` is generally preferable to cron.
 
 `fire-smoke-detect-yolov4` is a Git submodule pointing to the upstream
 [gengyanlei/fire-smoke-detect-yolov4](https://github.com/gengyanlei/fire-smoke-detect-yolov4)
-repository. Clone this project with:
+repository. This local checkout includes a PyTorch checkpoint-loading
+compatibility commit; push that submodule commit to an accessible fork before
+sharing this parent repository. Clone a shared copy with:
 
 ```sh
 git clone --recurse-submodules <this-repository-url>
