@@ -3,9 +3,8 @@
 ## 安装
 
 ```sh
-git clone --recurse-submodules <仓库地址> /opt/smoke-monitor
+git clone <仓库地址> /opt/smoke-monitor
 cd /opt/smoke-monitor
-git submodule update --init --recursive
 python -m pip install -r requirements.txt
 ```
 
@@ -70,6 +69,48 @@ python smoke_monitor.py --discover --discovery-every 3600 --camera-list cameras.
 ```sh
 python smoke_monitor.py --test-local <测试文件夹> --output local_test_output
 ```
+
+## 训练 YOLOE
+
+在 `operant` 环境中训练 YOLOE-26S：
+
+```sh
+python train_yoloe.py --device 0
+```
+
+没有 NVIDIA GPU 时使用 `--device cpu`。
+
+训练完成后的 `best.pt` 请复制到 `weights/`。默认权重是 `weights/active.pt`；通过
+`--weights weights/<模型文件>.pt` 可切换模型。
+
+使用默认 YOLOE 权重进行摄像头检测：
+
+```sh
+python smoke_monitor.py --discover --discovery-every 3600 --camera-list cameras.csv --detection-log detections.jsonl --interval 5
+```
+
+在 Indoor Fire Smoke 数据集的 `test` 集上评测默认 YOLOE 权重：
+
+```sh
+python evaluate_fire_smoke_models.py --dataset "data/Indoor Fire Smoke" --split test --output-dir evaluation_results
+```
+
+快速试运行前 20 张图像：
+
+```sh
+python evaluate_fire_smoke_models.py --dataset "data/Indoor Fire Smoke" --max-images 20
+```
+
+评测结果目录包含：
+
+```text
+evaluation_results/
+├── results.json
+└── yoloe/
+```
+
+`results.json` 还会列出每个失败图片的推理耗时、标注框、预测框、误报、漏检和对应 IoU 阈值；
+运行时也会逐条输出这些失败案例。
 
 本地测试和摄像头监控都会在日志中输出每张图像的 `inference` 毫秒耗时；阳性检测的
 `detections.jsonl` 记录中也包含 `inference_ms`。

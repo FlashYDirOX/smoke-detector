@@ -20,7 +20,6 @@ import os
 import shlex
 import socket
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -34,8 +33,8 @@ from urllib.request import Request, urlopen
 import cv2
 import numpy as np
 
-# Use the pinned YOLOv5 implementation that ships with the supplied best.pt.
-YOLOV5_ROOT = Path(__file__).resolve().parent / "fire-smoke-detect-yolov4" / "yolov5"
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_WEIGHTS = PROJECT_ROOT / "weights" / "active.pt"
 
 # Secrets are supplied by the systemd EnvironmentFile, not stored in source.
 RTSP_USERNAME = os.getenv("RTSP_USERNAME")
@@ -211,90 +210,50 @@ def discover(
     return found
 
 
-class YoloV5Detector:
-    """Inference adapter for the bundled YOLOv5 fire/smoke `best.pt` model."""
+class YoloEDetector:
+    """Ultralytics detector for a locally fine-tuned YOLOE checkpoint."""
 
     def __init__(
         self,
         weights: Path,
         confidence: float,
-        nms: float,
         image_size: int,
         device_name: str,
     ) -> None:
-        if not weights.is_file() or weights.stat().st_size == 0:
-            raise FileNotFoundError(f"YOLO weights are missing or empty: {weights}")
-        sys.path.insert(0, str(YOLOV5_ROOT))
-        import torch
-        from models.experimental import attempt_load
-        from utils.datasets import letterbox
-        from utils.general import check_img_size, non_max_suppression, scale_coords
-        from utils.torch_utils import select_device
-
-        self.torch = torch
-        self.letterbox = letterbox
-        self.non_max_suppression = non_max_suppression
-        self.scale_coords = scale_coords
-        self.device = select_device(device_name)
-        # The bundled upstream YOLOv5 loader predates PyTorch 2.6, whose
-        # torch.load default is weights_only=True. Apply the compatibility
-        # override only while loading this trusted local checkpoint, leaving
-        # the upstream submodule source unchanged.
-        original_torch_load = torch.load
-
-        def load_trusted_checkpoint(*args, **kwargs):
-            kwargs.setdefault("weights_only", False)
-            try:
-                return original_torch_load(*args, **kwargs)
-            except TypeError as error:
-                if "weights_only" not in str(error):
-                    raise
-                kwargs.pop("weights_only", None)
-                return original_torch_load(*args, **kwargs)
-
-        torch.load = load_trusted_checkpoint
         try:
-            self.model = attempt_load(str(weights), map_location=self.device)
-        finally:
-            torch.load = original_torch_load
-        self.stride = int(self.model.stride.max())
-        self.image_size = check_img_size(image_size, s=self.stride)
-        self.half = self.device.type != "cpu"
-        if self.half:
-            self.model.half()
-        self.names = (
-            self.model.module.names
-            if hasattr(self.model, "module")
-            else self.model.names
-        )
-        self.confidence, self.nms = confidence, nms
+            from ultralytics import YOLO
+        except ImportError as error:
+            raise ImportError(
+                "The YOLOv26 backend requires Ultralytics. Install it with: python -m pip install -U ultralytics"
+            ) from error
+        if not weights.is_file() or weights.stat().st_size == 0:
+            raise FileNotFoundError(f"YOLOE weights are missing or empty: {weights}")
+        self.model = YOLO(str(weights))
+        self.confidence = confidence
+        self.image_size = image_size
+        self.device_name = device_name
 
     def detect(self, frame: np.ndarray) -> list[dict]:
-        # This repository vendors an early YOLOv5 implementation whose
-        # letterbox() API predates the `stride` parameter.
-        image = self.letterbox(frame, new_shape=self.image_size)[0]
-        image = image[:, :, ::-1].transpose(2, 0, 1)  # BGR HWC -> RGB CHW
-        image = np.ascontiguousarray(image)
-        tensor = self.torch.from_numpy(image).to(self.device)
-        tensor = tensor.half() if self.half else tensor.float()
-        tensor /= 255.0
-        if tensor.ndimension() == 3:
-            tensor = tensor.unsqueeze(0)
-        with self.torch.no_grad():
-            prediction = self.model(tensor, augment=False)[0]
-        detections = self.non_max_suppression(prediction, self.confidence, self.nms)[0]
-        if detections is None or not len(detections):
+        result = self.model.predict(
+            source=frame,
+            conf=self.confidence,
+            imgsz=self.image_size,
+            device=self.device_name,
+            verbose=False,
+        )[0]
+        if result.boxes is None:
             return []
-        detections[:, :4] = self.scale_coords(
-            tensor.shape[2:], detections[:, :4], frame.shape
-        ).round()
+        boxes = result.boxes
+        names = self.model.names
         return [
             {
-                "label": self.names[int(class_id)],
+                "label": str(names[int(class_id)]),
                 "confidence": round(float(confidence), 4),
                 "box": [int(value) for value in xyxy],
             }
-            for *xyxy, confidence, class_id in detections
+            for xyxy, confidence, class_id in zip(
+                boxes.xyxy.cpu().tolist(), boxes.conf.cpu().tolist(), boxes.cls.cpu().tolist()
+            )
         ]
 
 
@@ -388,7 +347,7 @@ def emit_alarm(
 
 
 def annotate(frame: np.ndarray, detections: list[dict]) -> np.ndarray:
-    """Return a copy of a frame marked with its YOLOv5 detections."""
+    """Return a copy of a frame marked with its YOLOE detections."""
     result = frame.copy()
     colors = {"smoke": (0, 165, 255), "fire": (0, 0, 255)}  # BGR
     for item in detections:
@@ -408,9 +367,7 @@ def annotate(frame: np.ndarray, detections: list[dict]) -> np.ndarray:
     return result
 
 
-def test_local(
-    detector: YoloV5Detector, source: Path, output: Path, alert_labels: set[str]
-) -> None:
+def test_local(detector: YoloEDetector, source: Path, output: Path, alert_labels: set[str]) -> None:
     """Run inference on an image folder (VOC roots automatically use JPEGImages)."""
     image_root = source / "JPEGImages" if (source / "JPEGImages").is_dir() else source
     if not image_root.is_dir():
@@ -474,7 +431,7 @@ def test_local(
 def monitor(
     registry: CameraRegistry,
     detection_log: DetectionLog,
-    detector: YoloV5Detector,
+    detector,
     username: str,
     password: str,
     interval: float,
@@ -541,7 +498,6 @@ def monitor(
 
 
 def main() -> int:
-    default_weights = YOLOV5_ROOT / "best.pt"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--network", default="192.168.10.0/24", help="authorized IPv4 CIDR to scan"
@@ -595,7 +551,10 @@ def main() -> int:
         help="annotated output directory for --test-local",
     )
     parser.add_argument(
-        "--weights", type=Path, default=default_weights, help="YOLOv5 .pt model"
+        "--weights",
+        type=Path,
+        default=DEFAULT_WEIGHTS,
+        help="YOLOE .pt model path (default: weights/active.pt)",
     )
     parser.add_argument("--image-size", type=int, default=640)
     parser.add_argument("--device", default="cpu", help="YOLO device, e.g. cpu or 0")
@@ -603,7 +562,6 @@ def main() -> int:
         "--interval", type=float, default=5, help="seconds between capture rounds"
     )
     parser.add_argument("--confidence", type=float, default=0.30)
-    parser.add_argument("--nms", type=float, default=0.45)
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--timeout-ms", type=int, default=1500)
     parser.add_argument("--webhook", help="HTTPS endpoint for JSON alarm events")
@@ -662,8 +620,8 @@ def main() -> int:
             if not args.discover:
                 parser.error("--discover-only requires --discover")
             return 0
-        detector = YoloV5Detector(
-            args.weights, args.confidence, args.nms, args.image_size, args.device
+        detector = YoloEDetector(
+            args.weights, args.confidence, args.image_size, args.device
         )
         alert_labels = {label.lower() for label in args.alert_labels}
         if args.test_local:
@@ -709,5 +667,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (FileNotFoundError, ValueError, cv2.error) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+        logging.error("%s", error)
         raise SystemExit(2)

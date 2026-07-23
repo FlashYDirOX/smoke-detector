@@ -6,6 +6,12 @@ __pycache__/
 cameras.csv
 cameras.csv.tmp
 detections.jsonl
+evaluation_results/
+# Locally stored model checkpoints (select one with --weights)
+weights/*.pt
+yoloe-*.pt
+mobileclip*.ts
+runs/
 local_test_output/
 .env
 *.env
@@ -15,3 +21,5 @@ data/
 
 # macOS metadata
 .DS_Store
+
+weights/**/*.pt

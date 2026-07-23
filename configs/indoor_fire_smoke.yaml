@@ -1,0 +1,8 @@
+# YOLO detection labels: 0=fire, 1=smoke
+path: ../data/Indoor Fire Smoke
+train: train/images
+val: valid/images
+test: test/images
+names:
+  0: fire
+  1: smoke
